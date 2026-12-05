@@ -7,7 +7,10 @@ from test_mcp import market_app as app
 
 
 @pytest.fixture(autouse=True)
-def clean_cache():
+def clean_cache(monkeypatch):
+    def unavailable(_):
+        raise app.HTTPException(502, "Sina unavailable in this Eastmoney identity test")
+    monkeypatch.setattr(app, "get_sina_security_reference_data", unavailable)
     app.TOOL_CACHE.clear()
     app.TOOL_CACHE_INFLIGHT.clear()
     yield

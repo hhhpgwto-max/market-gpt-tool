@@ -2374,7 +2374,7 @@ def test_reliability_envelope_cache_and_health() -> None:
     )
     assert health["overall_status"] == "operational_on_observed_requests"
     assert health["observation_coverage"]["is_exhaustive_component_probe"] is False
-    assert health["routing_revision"] == "verified_disclosure_news_identity_v21_1"
+    assert health["routing_revision"] == "request_resilience_market_recovery_v22"
     assert health["cache"]["max_entries"] == market_app.TOOL_CACHE_MAX_ENTRIES
 
     market_app.PREFERRED_ROUTE_HEALTH.clear()
@@ -2519,6 +2519,7 @@ def test_historical_context_and_security_status_facts() -> None:
     original_tencent_kline = market_app.get_tencent_kline
     original_eastmoney_kline = market_app.get_eastmoney_kline
     original_json = market_app.read_public_json
+    original_sina_reference = market_app.get_sina_security_reference_data
     try:
         base = market_app.datetime(2025, 1, 1)
         items = [
@@ -2663,6 +2664,9 @@ def test_historical_context_and_security_status_facts() -> None:
         market_app.read_public_json = lambda *_: (_ for _ in ()).throw(
             market_app.HTTPException(status_code=502, detail="all hosts blocked")
         )
+        market_app.get_sina_security_reference_data = lambda *_: (_ for _ in ()).throw(
+            market_app.HTTPException(status_code=502, detail="Sina also unavailable")
+        )
         stale_reference = market_app.get_resilient_security_reference_data("600519")
         assert stale_reference["listing_date"] == "2001-08-27"
         assert stale_reference["cache_hit"] is True
@@ -2674,6 +2678,7 @@ def test_historical_context_and_security_status_facts() -> None:
         market_app.get_tencent_kline = original_tencent_kline
         market_app.get_eastmoney_kline = original_eastmoney_kline
         market_app.read_public_json = original_json
+        market_app.get_sina_security_reference_data = original_sina_reference
 
 
 def test_candidate_research_screen_evidence_gates() -> None:
@@ -4352,7 +4357,7 @@ def main() -> None:
     with TestClient(market_app.app, base_url="http://127.0.0.1:8000") as client:
         health = client.get("/health")
         assert health.status_code == 200, health.text
-        assert health.json()["routing_revision"] == "verified_disclosure_news_identity_v21_1"
+        assert health.json()["routing_revision"] == "request_resilience_market_recovery_v22"
 
         for legacy_path in (
             "/search?keyword=600000",

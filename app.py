@@ -7,9 +7,10 @@ import logging
 import re
 import ssl
 import socket
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from contextlib import asynccontextmanager
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -35,14 +36,34 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from overview_recovery import (
+    parse_legulegu_breadth,
+    parse_sina_industries,
+    validate_eastmoney_aggregate,
+)
+
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 REQUEST_LOGGER = logging.getLogger("market_sentinel.requests")
+REQUEST_LOGGER.setLevel(logging.INFO)
+REQUEST_LOGGER.propagate = False
+if not REQUEST_LOGGER.handlers:
+    _request_handler = logging.StreamHandler()
+    _request_handler.setFormatter(logging.Formatter("%(message)s"))
+    REQUEST_LOGGER.addHandler(_request_handler)
 
 
 APP_NAME = os.getenv("MARKET_TOOL_NAME", "market-gpt-tool")
-ROUTING_REVISION = "verified_disclosure_news_identity_v21_1"
-MCP_RESPONSE_BUDGET_SECONDS = 20.0
+ROUTING_REVISION = "request_resilience_market_recovery_v22"
+# Leave transport/serialization headroom before the observed ~20s connector limit.
+MCP_RESPONSE_BUDGET_SECONDS = 17.0
+PROCESS_INSTANCE_ID = uuid4().hex
+PROCESS_STARTED_AT = datetime.now(timezone.utc).isoformat()
+PROCESS_STARTED_MONOTONIC = perf_counter()
+HTTP_REQUEST_ID: ContextVar[str | None] = ContextVar("sentinel_http_request_id", default=None)
+REQUEST_DIAGNOSTICS_LOCK = Lock()
+REQUEST_DIAGNOSTICS: dict[str, Any] = {"started": 0, "completed": 0, "failed": 0, "cancelled": 0}
+RECENT_REQUEST_FAILURES: deque[dict[str, Any]] = deque(maxlen=20)
 # urllib otherwise rebuilds the trusted certificate store for every HTTPS request.
 # The immutable shared context keeps certificate and hostname verification enabled.
 PUBLIC_TLS_CONTEXT = ssl.create_default_context()
@@ -97,11 +118,23 @@ def log_request_outcome(
     """Log a fixed, non-sensitive diagnostic allowlist, never arguments or errors."""
     record = {
         "request_id": request_id,
+        "instance_id": PROCESS_INSTANCE_ID,
         "tool": tool,
         "stage": stage,
         "error_type": error_type,
         "elapsed_ms": int((perf_counter() - started_at) * 1000),
     }
+    with REQUEST_DIAGNOSTICS_LOCK:
+        if stage == "started":
+            REQUEST_DIAGNOSTICS["started"] += 1
+        elif stage == "client_cancelled":
+            REQUEST_DIAGNOSTICS["cancelled"] += 1
+        elif stage == "failed":
+            REQUEST_DIAGNOSTICS["failed"] += 1
+        elif stage in {"completed", "completed_partial"}:
+            REQUEST_DIAGNOSTICS["completed"] += 1
+        if error_type or stage == "client_cancelled":
+            RECENT_REQUEST_FAILURES.append({**record, "observed_at": datetime.now(timezone.utc).isoformat()})
     REQUEST_LOGGER.log(
         logging.WARNING if error_type else logging.INFO,
         json.dumps(record, separators=(",", ":")),
@@ -120,10 +153,16 @@ class NonBlockingFastMCP(FastMCP):
             else:
                 @wraps(fn)
                 async def nonblocking(*call_args, **call_kwargs):
-                    request_id = uuid4().hex
+                    request_id = HTTP_REQUEST_ID.get() or uuid4().hex
                     started_at = perf_counter()
+                    log_request_outcome(request_id, fn.__name__, "started", None, started_at)
                     context = copy_context()
-                    future = MCP_REQUEST_EXECUTOR.submit(
+                    executor = (
+                        HEALTH_REQUEST_EXECUTOR
+                        if fn.__name__ == "get_market_data_health"
+                        else MCP_REQUEST_EXECUTOR
+                    )
+                    future = executor.submit(
                         context.run, fn, *call_args, **call_kwargs
                     )
                     try:
@@ -237,15 +276,70 @@ mcp_http_app = mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     async with mcp.session_manager.run():
+        REQUEST_LOGGER.info(json.dumps({"stage": "process_ready", "instance_id": PROCESS_INSTANCE_ID, "started_at": PROCESS_STARTED_AT, "routing_revision": ROUTING_REVISION}))
         yield
 
 
 app = FastAPI(
     title="Market GPT Tool",
-    version="0.21.1",
+    version="0.22.0",
     description="A read-only A-share market data MCP service for ChatGPT.",
     lifespan=lifespan,
 )
+
+
+class MCPTransportDiagnostics:
+    """Correlate HTTP arrival with tool outcomes without reading request bodies."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path", "").rstrip("/") != "/mcp":
+            await self.app(scope, receive, send)
+            return
+        request_id = uuid4().hex
+        token = HTTP_REQUEST_ID.set(request_id)
+        started = perf_counter()
+        status = None
+        outcome = "transport_completed"
+        method = scope.get("method")
+        if method not in {"POST", "GET", "DELETE", "OPTIONS"}:
+            method = "OTHER"
+
+        def emit(stage):
+            REQUEST_LOGGER.info(json.dumps({
+                "stage": stage, "request_id": request_id,
+                "instance_id": PROCESS_INSTANCE_ID, "method": method,
+                "status_code": status, "elapsed_ms": int((perf_counter() - started) * 1000),
+            }, separators=(",", ":")))
+
+        async def traced_send(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                message = {**message, "headers": [
+                    *message.get("headers", []),
+                    (b"x-sentinel-request-id", request_id.encode("ascii")),
+                    (b"x-sentinel-instance-id", PROCESS_INSTANCE_ID.encode("ascii")),
+                ]}
+            await send(message)
+
+        emit("transport_received")
+        try:
+            await self.app(scope, receive, traced_send)
+        except asyncio.CancelledError:
+            outcome = "transport_cancelled"
+            raise
+        except Exception:
+            outcome = "transport_failed"
+            raise
+        finally:
+            emit(outcome)
+            HTTP_REQUEST_ID.reset(token)
+
+
+app.add_middleware(MCPTransportDiagnostics)
 
 app.add_middleware(
     CORSMiddleware,
@@ -585,9 +679,12 @@ SECURITY_REFERENCE_EXECUTOR = ThreadPoolExecutor(max_workers=6)
 DECISION_COMPONENT_EXECUTOR = BoundedResearchExecutor(max_workers=12, max_pending=24)
 # Reject excess requests rather than queueing another full packet budget.
 MCP_REQUEST_EXECUTOR = BoundedResearchExecutor(max_workers=4, max_pending=4)
+# Health is process-local and must remain available while provider work is busy.
+HEALTH_REQUEST_EXECUTOR = BoundedResearchExecutor(max_workers=1, max_pending=2)
 QUOTE_SOURCE_EXECUTOR = BoundedResearchExecutor(max_workers=8, max_pending=16)
 NEWS_SOURCE_EXECUTOR = BoundedResearchExecutor(max_workers=4, max_pending=12)
 SECURITY_REFERENCE_SOURCE_EXECUTOR = BoundedResearchExecutor(max_workers=6, max_pending=18)
+OVERVIEW_RECOVERY_EXECUTOR = BoundedResearchExecutor(max_workers=4, max_pending=8)
 NEWS_SOURCE_BUDGET_SECONDS = 5.5
 
 
@@ -860,6 +957,8 @@ def source_name_from_url(url: str) -> str:
         return "tencent"
     if "sina" in text:
         return "sina"
+    if "legulegu.com" in text:
+        return "legulegu"
     return "public_market_source"
 
 
@@ -1051,13 +1150,14 @@ def prefer_primary_public_source(
     fallback: tuple[str, Any],
     timeout_seconds: float,
     degradation_route: str | None = None,
+    executor: Any = None,
 ) -> tuple[Any, str, list[str]]:
     """Prefetch a fallback concurrently without discarding a healthy richer primary."""
     primary_source, primary_getter = primary
     fallback_source, fallback_getter = fallback
     futures = {
-        PUBLIC_SOURCE_EXECUTOR.submit(primary_getter): primary_source,
-        PUBLIC_SOURCE_EXECUTOR.submit(fallback_getter): fallback_source,
+        (executor or PUBLIC_SOURCE_EXECUTOR).submit(primary_getter): primary_source,
+        (executor or PUBLIC_SOURCE_EXECUTOR).submit(fallback_getter): fallback_source,
     }
     pending = set(futures)
     errors: list[str] = []
@@ -1412,7 +1512,9 @@ def to_number(value: Any) -> float | None:
         return None
 
 
-def read_market_text(url: str, referer: str, timeout: int = 3) -> str:
+def read_market_text(
+    url: str, referer: str, timeout: int = 3, encoding: str = "gbk"
+) -> str:
     request = Request(
         url,
         headers={
@@ -1425,7 +1527,7 @@ def read_market_text(url: str, referer: str, timeout: int = 3) -> str:
     try:
         # Callers construct URLs from a fixed quote-provider host list.
         with urlopen(request, timeout=timeout, context=PUBLIC_TLS_CONTEXT) as response:  # nosec B310
-            text = response.read().decode("gbk", errors="replace")
+            text = response.read().decode(encoding, errors="replace")
         record_source_health(source, True, int((perf_counter() - started_at) * 1000))
         return text
     except OSError as exc:
@@ -1872,6 +1974,7 @@ def health() -> dict[str, Any]:
         "name": APP_NAME,
         "routing_revision": ROUTING_REVISION,
         "time": now_iso(),
+        "runtime": data_health["runtime"],
         "data_health": data_health,
     }
 
@@ -3983,6 +4086,9 @@ def market_breadth_promotion_quality(
     )
     activity = overview.get("market_activity_facts") or {}
     reasons: list[str] = []
+    coverage = overview.get("market_breadth_coverage_status")
+    if coverage and not str(coverage).startswith("complete"):
+        reasons.append("market_breadth_coverage_incomplete")
     if breadth_alignment.get("status") != "aligned":
         reasons.append("market_breadth_not_temporally_aligned_with_indices")
     if breadth_component_status.get("status") not in {"live", "fresh_cache"}:
@@ -4011,6 +4117,7 @@ def market_breadth_promotion_quality(
         "failed_conditions": reasons,
         "market_time": breadth_market_time,
         "component_status": breadth_component_status.get("status"),
+        "coverage_status": coverage,
         "temporal_alignment_status": breadth_alignment.get("status"),
         "overview_structure_alignment_status": temporal_alignment.get("status"),
         "breadth_to_index_alignment": breadth_alignment,
@@ -6336,6 +6443,50 @@ def consume_background_future(future: Any) -> None:
         return
 
 
+def get_sina_security_reference_data(symbol: str) -> dict[str, Any]:
+    from sina_reference import parse_company_industry, parse_company_profile
+
+    symbol = normalize_symbol(symbol)
+    security = security_metadata(symbol)
+    if security["security_type"] != "a_share":
+        raise HTTPException(502, "Sina company reference applies only to ordinary A-shares")
+    root = "https://vip.stock.finance.sina.com.cn/corp/go.php/"
+    profile_url = f"{root}vCI_CorpInfo/stockid/{symbol}.phtml"
+    industry_url = f"{root}vCI_CorpOtherInfo/stockid/{symbol}/menu_num/2.phtml"
+
+    def profile():
+        return parse_company_profile(read_market_text(profile_url, "https://finance.sina.com.cn/", 3), symbol, security["exchange"])
+
+    def industry():
+        return parse_company_industry(read_market_text(industry_url, "https://finance.sina.com.cn/", 3), symbol)
+
+    results, _, errors = collect_components(
+        {"sina_company_profile": profile, "sina_company_industry": industry},
+        3, executor=SECURITY_REFERENCE_SOURCE_EXECUTOR,
+    )
+    data = results.get("sina_company_profile")
+    if not data:
+        raise HTTPException(502, "Sina company reference unavailable: " + "; ".join(str(item["message"]) for item in errors))
+    industry_data = results.get("sina_company_industry") or {}
+    return {
+        **data, **industry_data,
+        "industry": industry_data.get("industry"),
+        "region": None, "total_shares": None, "circulating_shares": None,
+        "source_security_status_code": None,
+        "source": "sina_company_reference",
+        "source_errors": errors,
+        "field_sources": {
+            "name": profile_url, "company_name": profile_url, "listing_date": profile_url,
+            **({"industry": industry_url} if industry_data else {}),
+        },
+        "source_updated_at": None,
+        "source_time_scope": "undated_slow_changing_reference_not_a_live_market_observation",
+        "missing_fields": ["region", "total_shares", "circulating_shares", "source_security_status_code", *([] if industry_data else ["industry"])],
+        "data_status": "partial_data",
+        "queried_at": now_iso(),
+    }
+
+
 def get_security_reference_data(symbol: str) -> dict[str, Any]:
     symbol = normalize_symbol(symbol)
     fields = "f57,f58,f43,f47,f48,f60,f124,f189,f292,f84,f85,f127,f128"
@@ -6351,8 +6502,8 @@ def get_security_reference_data(symbol: str) -> dict[str, Any]:
             read_public_json,
             f"https://{host}/api/qt/stock/get?{query}",
             "https://quote.eastmoney.com/",
-            3,
             2,
+            1,
         ): host
         for host in hosts
     }
@@ -6360,7 +6511,7 @@ def get_security_reference_data(symbol: str) -> dict[str, Any]:
     data: dict[str, Any] = {}
     selected_host: str | None = None
     errors: list[str] = []
-    deadline = perf_counter() + 6
+    deadline = perf_counter() + 2.5
     try:
         while pending and not data:
             remaining = deadline - perf_counter()
@@ -6393,7 +6544,7 @@ def get_security_reference_data(symbol: str) -> dict[str, Any]:
         for future in pending:
             if not data:
                 errors.append(
-                    f"{futures[future]}: security reference request exceeded the 6 second budget"
+                    f"{futures[future]}: security reference primary exceeded the 2.5 second budget"
                 )
             future.add_done_callback(consume_background_future)
             future.cancel()
@@ -6401,11 +6552,17 @@ def get_security_reference_data(symbol: str) -> dict[str, Any]:
         for future in pending:
             future.cancel()
     if not data or not selected_host:
-        raise HTTPException(
-            status_code=502,
-            detail="Security reference unavailable from all public hosts: "
-            + "; ".join(errors),
-        )
+        try:
+            fallback = get_sina_security_reference_data(symbol)
+            fallback["source_errors"] = [*errors, *fallback.get("source_errors", [])]
+            fallback["recovery_status"] = "independent_reference_fallback"
+            return fallback
+        except HTTPException as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="Security reference unavailable from all public hosts: "
+                + "; ".join([*errors, str(exc.detail)]),
+            ) from exc
     return {
         "symbol": symbol,
         "name": clean_value(data.get("f58")),
@@ -6445,6 +6602,7 @@ def get_resilient_security_reference_data(symbol: str) -> dict[str, Any]:
             21600,
             load_verified,
             inflight_wait_timeout_seconds=6,
+            partial_ttl_seconds=300,
         )
         if not valid_identity(data):
             raise HTTPException(502, "Cached security reference identity mismatch")
@@ -6566,6 +6724,9 @@ def build_security_status_data(
         "security_type": security["security_type"],
         "exchange": security["exchange"],
         "industry": reference.get("industry"),
+        "industry_classification": reference.get("industry_classification"),
+        "reference_field_sources": reference.get("field_sources", {}),
+        "reference_source_updated_at": reference.get("source_updated_at"),
         "region": reference.get("region"),
         "listing_date": listing_date,
         "listing_age_calendar_days": listing_age_days,
@@ -6617,7 +6778,7 @@ def build_security_status_data(
             *(reference.get("source_errors") or []),
         ],
         "queried_at": now_iso(),
-        "data_status": "full_data" if quote_payload and reference else "partial_data",
+        "data_status": "full_data" if quote_payload and reference and reference.get("data_status") != "partial_data" else "partial_data",
         "note": "This tool reports observable status facts and standard rule references. It does not infer whether a security should be traded.",
     }
 
@@ -7095,11 +7256,15 @@ def build_evidence_snapshot(
     temporal_alignment = mapping(structure.get("temporal_alignment"))
     component_times = mapping(temporal_alignment.get("component_market_times"))
     breadth = mapping(mapping(overview.get("market_breadth")).get("all_market"))
+    breadth_coverage = overview.get("market_breadth_coverage_status")
+    breadth_incomplete = bool(breadth_coverage and not str(breadth_coverage).startswith("complete"))
     for name in ("rise_count", "fall_count", "flat_count", "limit_up_count", "limit_down_count"):
         add(
             f"market.breadth.{name}", breadth.get(name), "market_overview",
             overview.get("market_breadth_source"), component_times.get("market_breadth"),
-            "security_count", "current_session", basis={"universe": "ordinary_a_shares"},
+            "security_count", "current_session",
+            extra_reasons=("market_breadth_coverage_incomplete",) if breadth_incomplete else (),
+            basis={"universe": "ordinary_a_shares", "coverage_status": breadth_coverage},
         )
     indices = overview.get("indices")
     for index in (indices if isinstance(indices, list) else [])[:3]:
@@ -12074,40 +12239,36 @@ def get_fastest_index_component() -> dict[str, Any]:
 
 
 def get_overview_board_component(limit: int) -> dict[str, Any]:
-    errors = []
-    for source, getter in (
-        (
-            "eastmoney_industry",
-            lambda _limit: get_eastmoney_industry_boards(500),
+    def primary():
+        rows = get_eastmoney_industry_boards(500)
+        if not rows:
+            raise HTTPException(502, "Eastmoney returned no industry-board rows")
+        return rows
+
+    rows, source, errors = prefer_primary_public_source(
+        ("eastmoney_industry", primary),
+        ("sina_industry_public", lambda: parse_sina_industries(read_market_text(
+            "https://money.finance.sina.com.cn/q/view/newSinaHy.php",
+            "https://finance.sina.com.cn/", 3,
+        ))),
+        timeout_seconds=7.5,
+        executor=OVERVIEW_RECOVERY_EXECUTOR,
+    )
+    is_fallback = source == "sina_industry_public"
+    return {
+        "boards": rows[:limit],
+        "board_universe_current_summary": summarize_change_participation(rows),
+        "board_universe_count": len(rows),
+        "board_universe_scope": (
+            "sina_industry_classification_not_shenwan; source_timestamp_unavailable"
+            if is_fallback else
+            "provider_industry_board_universe_with_disclosed_or_unlabeled_levels"
         ),
-        (
-            "efinance_calculated",
-            lambda _limit: get_calculated_industry_boards(500),
-        ),
-    ):
-        try:
-            board_universe = getter(limit)
-            if not board_universe:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"{source} returned no industry-board rows.",
-                )
-            return {
-                "boards": board_universe[:limit],
-                "board_universe_current_summary": summarize_change_participation(
-                    board_universe
-                ),
-                "board_universe_count": len(board_universe),
-                "board_universe_scope": (
-                    "provider_industry_board_universe_with_disclosed_or_unlabeled_levels"
-                ),
-                "source": source,
-                "source_errors": errors,
-            }
-        except (HTTPException, OSError, ValueError, TypeError) as exc:
-            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            errors.append(f"{source}: {detail}")
-    raise HTTPException(status_code=502, detail="; ".join(errors))
+        "source": source,
+        "source_errors": errors,
+        "data_status": "partial_data" if is_fallback else "full_data",
+        "source_time_status": "not_provided_by_source" if is_fallback else "see_rows",
+    }
 
 
 def get_eastmoney_market_aggregate() -> dict[str, Any]:
@@ -12124,13 +12285,13 @@ def get_eastmoney_market_aggregate() -> dict[str, Any]:
         "push2delay.eastmoney.com",
         "82.push2.eastmoney.com",
     )
-    executor = ThreadPoolExecutor(max_workers=len(hosts))
+    executor = PUBLIC_SOURCE_EXECUTOR
     futures = {
         executor.submit(
             read_public_json,
             f"https://{host}/api/qt/ulist.np/get?{query}",
             "https://quote.eastmoney.com/",
-            5,
+            3,
             1,
         ): host
         for host in hosts
@@ -12138,7 +12299,7 @@ def get_eastmoney_market_aggregate() -> dict[str, Any]:
     pending = set(futures)
     payload: dict[str, Any] | None = None
     errors: list[str] = []
-    deadline = perf_counter() + 6.5
+    deadline = perf_counter() + 4.5
     try:
         while pending and payload is None:
             remaining = deadline - perf_counter()
@@ -12155,25 +12316,21 @@ def get_eastmoney_market_aggregate() -> dict[str, Any]:
                 host = futures[future]
                 try:
                     candidate = future.result()
-                    if not (((candidate.get("data") or {}).get("diff")) or []):
-                        raise HTTPException(
-                            status_code=502,
-                            detail="aggregate response contained no rows",
-                        )
+                    validate_eastmoney_aggregate(candidate)
                     payload = candidate
                     break
                 except HTTPException as exc:
                     errors.append(f"{host}: {exc.detail}")
                 except Exception as exc:  # pragma: no cover - defensive source boundary
                     errors.append(f"{host}: {exc}")
-        for future in pending:
-            future.cancel()
     finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        for future in pending:
+            future.add_done_callback(consume_background_future)
+            future.cancel()
     if payload is None:
         raise HTTPException(
             status_code=502,
-            detail="Fast market aggregate unavailable within 6.5 seconds: "
+            detail="Fast market aggregate unavailable within 4.5 seconds: "
             + "; ".join(errors),
         )
     rows = ((payload.get("data") or {}).get("diff")) or []
@@ -12264,19 +12421,51 @@ def get_eastmoney_market_aggregate() -> dict[str, Any]:
         "row_count": aggregate_counts()["stock_count"],
         "coverage_status": "complete_exchange_aggregate",
         "source": "eastmoney_a_share_exchange_aggregate",
+        "source_errors": errors,
+    }
+
+
+def get_legulegu_breadth_component() -> dict[str, Any]:
+    parsed = parse_legulegu_breadth(read_market_text(
+        "https://legulegu.com/stockdata/market-activity",
+        "https://legulegu.com/", 3, encoding="utf-8",
+    ))
+    observed_at = datetime.fromisoformat(parsed["market_time"])
+    if observed_at > datetime.now(MARKET_TIMEZONE) + timedelta(minutes=5):
+        raise HTTPException(502, "Market breadth source timestamp is in the future")
+    observed_counts = {key: None for key in empty_breadth_counts()}
+    observed_counts.update(parsed["counts"])
+    return {
+        "breadth": {
+            "scope": parsed["coverage"],
+            "all_market": None,
+            "observed_market": observed_counts,
+            "by_exchange": {},
+            "missing_exchanges": ["BSE"],
+            "consecutive_limit_up_status": "unavailable_from_this_source",
+        },
+        "turnover": None,
+        "market_time": parsed["market_time"],
+        "row_count": parsed["counts"]["stock_count"],
+        "coverage_status": "partial_SSE_SZSE_only_excludes_BSE",
+        "source": "legulegu_market_activity_public",
+        "source_url": "https://legulegu.com/stockdata/market-activity",
         "source_errors": [],
+        "data_status": "partial_data",
+        "is_stale": is_market_time_stale(parsed["market_time"]),
+        "missing_fields": ["all_market_breadth", "BSE_breadth", "turnover"],
     }
 
 
 def get_overview_breadth_component() -> dict[str, Any]:
-    try:
-        return get_eastmoney_market_aggregate()
-    except (HTTPException, OSError, ValueError, TypeError) as exc:
-        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-        raise HTTPException(
-            status_code=502,
-            detail=f"eastmoney_a_share_exchange_aggregate: {detail}",
-        ) from exc
+    result, _, errors = prefer_primary_public_source(
+        ("eastmoney_a_share_exchange_aggregate", get_eastmoney_market_aggregate),
+        ("legulegu_market_activity_public", get_legulegu_breadth_component),
+        timeout_seconds=7.5,
+        executor=OVERVIEW_RECOVERY_EXECUTOR,
+    )
+    result["source_errors"] = [*errors, *result.get("source_errors", [])]
+    return result
 
 
 def build_market_cross_checks(
@@ -12901,7 +13090,7 @@ def get_market_overview_data(limit: int) -> dict[str, Any]:
             ),
         },
     }
-    if breadth and limit_activity_stats:
+    if breadth and isinstance(breadth.get("all_market"), dict) and limit_activity_stats:
         all_counts = breadth.get("all_market") or {}
         for key in (
             "limit_up_count",
@@ -13115,11 +13304,14 @@ def get_market_overview_data(limit: int) -> dict[str, Any]:
         "industry_board_source": board_source,
         "industry_board_universe_count": board_component.get("board_universe_count"),
         "industry_board_universe_scope": board_component.get("board_universe_scope"),
+        "industry_board_data_status": board_component.get("data_status"),
+        "industry_board_source_time_status": board_component.get("source_time_status"),
         "industry_board_errors": board_component.get("source_errors", [])
         if not boards
         else [],
         "market_breadth": breadth,
         "market_breadth_source": breadth_component.get("source", "unavailable"),
+        "market_breadth_market_time": breadth_component.get("market_time"),
         "market_breadth_coverage_status": breadth_component.get("coverage_status"),
         "market_breadth_row_count": breadth_component.get("row_count"),
         "market_breadth_detail_status": (
@@ -13149,6 +13341,7 @@ def get_market_overview_data(limit: int) -> dict[str, Any]:
             if breadth
             and turnover
             and boards
+            and board_component.get("data_status") != "partial_data"
             and limit_activity_stats
             and str(breadth_component.get("coverage_status") or "").startswith(
                 "complete"
@@ -13198,7 +13391,13 @@ def compact_market_overview_for_snapshot(payload: dict[str, Any]) -> dict[str, A
             "style_indices",
             "style_index_catalog",
             "industry_boards",
+            "industry_board_source",
+            "industry_board_data_status",
+            "industry_board_source_time_status",
             "market_breadth",
+            "market_breadth_source",
+            "market_breadth_coverage_status",
+            "market_breadth_market_time",
             "turnover",
             "limit_stats",
             "market_activity_facts",
@@ -13575,12 +13774,15 @@ def get_market_snapshot_data(
 
 
 def get_market_data_health_data() -> dict[str, Any]:
+    with REQUEST_DIAGNOSTICS_LOCK:
+        request_counts = dict(REQUEST_DIAGNOSTICS)
+        recent_failures = list(RECENT_REQUEST_FAILURES)
     with SOURCE_HEALTH_LOCK:
         observed = deepcopy(SOURCE_HEALTH)
     with PREFERRED_ROUTE_HEALTH_LOCK:
         preferred_routes = deepcopy(PREFERRED_ROUTE_HEALTH)
 
-    core_source_names = ("eastmoney", "tencent", "sina")
+    core_source_names = ("eastmoney", "tencent", "sina", "legulegu")
     sources = []
     for source in core_source_names:
         state = observed.get(source)
@@ -13705,13 +13907,21 @@ def get_market_data_health_data() -> dict[str, Any]:
         },
         "market_overview_route": {
             "status": "configured",
-            "observed_status": observed_route_status(["eastmoney", "tencent", "sina"]),
+            "observed_status": observed_route_status(["eastmoney", "tencent", "sina", "legulegu"]),
             "breadth_providers": [
                 "eastmoney_push2",
                 "eastmoney_push2delay",
                 "eastmoney_82_push2",
+                "legulegu_SSE_SZSE_only",
             ],
-            "strategy": "parallel_fastest_exchange_aggregate_v3_production_latency_budget",
+            "industry_providers": ["eastmoney_industry", "sina_industry_public"],
+            "strategy": "bounded_primary_with_independent_partial_fallback_preserving_coverage_and_time",
+        },
+        "security_reference_route": {
+            "status": "configured",
+            "observed_status": observed_route_status(["eastmoney", "sina"]),
+            "providers": ["eastmoney", "sina_company_reference"],
+            "strategy": "identity_checked_slow_reference_fallback_no_live_status_inference",
         },
         "etf_route": {
             "status": "configured",
@@ -13727,12 +13937,24 @@ def get_market_data_health_data() -> dict[str, Any]:
         "request_policy": {
             "response_deadline_seconds": MCP_RESPONSE_BUDGET_SECONDS,
             "max_concurrent_mcp_requests": 4,
+            "health_execution": "isolated_process_local_executor",
+            "transport_headroom_seconds": 3,
             "overload_behavior": "explicit_service_capacity_no_queue",
             "timeout_behavior": "unavailable_without_fabricated_market_data",
             "running_work_after_timeout": "retains_capacity_until_completed",
             "quote_provider_workers": 8,
             "quote_provider_max_pending": 16,
             "automatic_request_retries": 0,
+        },
+        "runtime": {
+            "instance_id": PROCESS_INSTANCE_ID,
+            "process_started_at": PROCESS_STARTED_AT,
+            "uptime_seconds": round(perf_counter() - PROCESS_STARTED_MONOTONIC, 3),
+            "request_counts": request_counts,
+            "recent_failures": recent_failures,
+            "diagnostic_scope": "this_process_only_resets_on_restart",
+            "log_correlation": "transport_received_and_tool_started_share_request_id",
+            "recovery": "For a connection timeout with no server request_id, wait for service readiness and retry the read once. For structured timeouts, retry only missing components; do not fan out duplicate packets.",
         },
         "routing_revision": ROUTING_REVISION,
         "degraded_mode": degraded,

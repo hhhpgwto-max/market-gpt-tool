@@ -16,10 +16,12 @@ from test_mcp import market_app as app
 
 
 @pytest.fixture(autouse=True)
-def isolated_cache():
+def isolated_cache(caplog):
+    app.REQUEST_LOGGER.addHandler(caplog.handler)
     app.TOOL_CACHE.clear()
     app.TOOL_CACHE_INFLIGHT.clear()
     yield
+    app.REQUEST_LOGGER.removeHandler(caplog.handler)
     app.TOOL_CACHE.clear()
     app.TOOL_CACHE_INFLIGHT.clear()
 
@@ -113,7 +115,9 @@ def test_mcp_deadline_preserves_busy_slot_until_real_work_finishes(monkeypatch):
         assert timed_out["error_type"] == "timeout"
         assert timed_out["data"] == {}
         assert not finished.is_set()
-        _, busy = await app.mcp.call_tool("get_market_data_health", {})
+        _, healthy = await app.mcp.call_tool("get_market_data_health", {})
+        assert healthy["ok"] is True
+        _, busy = await app.mcp.call_tool("get_a_share_quote", {"symbol": "600000"})
         assert busy["error_type"] == "service_capacity"
         assert busy["failure_layer"] == "service_capacity"
         release.set()
@@ -176,7 +180,7 @@ def test_boundary_logs_only_safe_fields_and_hides_unexpected_exception(monkeypat
     ]
     assert logs
     assert set(logs[-1]) == {
-        "request_id", "tool", "stage", "error_type", "elapsed_ms",
+        "request_id", "instance_id", "tool", "stage", "error_type", "elapsed_ms",
     }
     assert logs[-1]["request_id"] == result["request_id"]
     assert "SECRET" not in caplog.text
@@ -305,7 +309,7 @@ def test_partial_result_logs_source_failure_category_without_raw_error(monkeypat
     assert result["data_status"] == "partial_data"
     record = next(
         json.loads(item.message) for item in caplog.records
-        if item.name == "market_sentinel.requests"
+        if item.name == "market_sentinel.requests" and '"stage":"completed_partial"' in item.message
     )
     assert record["stage"] == "completed_partial"
     assert record["error_type"] == "timeout"
