@@ -28,6 +28,16 @@ ChatGPT Business 自定义应用填写方式：
 
 ## MCP 工具
 
+### 免费云端预热（2026-12-05）
+
+- GitHub Actions 的 `Sentinel free prewarm` 在北京时间周一至周五 08:45–15:30 约每 5 分钟访问一次 `/health`，包含午休；法定休市日暂按普通工作日处理。离开时段后，延迟任务和重试会主动跳过。夜间及周末仍按 Render 免费规则休眠。
+- 只唤醒并核验服务进程，不调用 MCP 行情工具，不刷新外部行情，不读写账本。`ready` 仅表示进程可达，不表示行情完整或实时；Render 唤醒中的 HTML、非 200、错误服务和不合法 JSON 均不算成功。
+- 最多两次请求、每次 70 秒，间隔 5 秒；整个云端任务最多 4 分钟，单任务串行，失败保留 Actions 运行结果。没有外部密钥、付费 runner、制品存储或依赖安装。
+- 按每月最多 23 个工作日及休眠尾段估算，自动预热占用约 161 小时，预算预留 170 小时；人工使用和同工作区其他服务另外计入 Render 的共享 750 小时。此任务不读取私人账单、不能自动感知总剩余额度；额度不足时应禁用该工作流，而不是升级收费。
+- 当前仓库为既有公开仓库，使用标准 Linux runner 免费。工作流拒绝在 fork 或改为私有仓库后运行，避免无意消耗私有仓库分钟数。仓库可见性不作变更。[GitHub Actions 计费说明](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+- 免费定时调度可能延迟或丢弃，公开仓库连续 60 天无活动时 GitHub 会暂停定时工作流；Render 也可能主动重启实例。因此这是减少冷启动的尽力措施，不保证每次调用均为热启动。[GitHub 调度限制](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)、[Render 免费限制](https://render.com/docs/free)
+- 暂停：在仓库 Actions 中禁用 `Sentinel free prewarm`。恢复：重新启用。`workflow_dispatch` 的 `force` 只做一次有界验收，不改变常规定时窗口；默认关闭。
+
 ### 连接故障恢复与诊断（2026-12-05，v22）
 
 - 工具执行预算为 17 秒，给连接端约 20 秒限制留下回执时间；执行超时返回结构化错误及请求编号。已运行的后台任务继续占用槽位直到结束，避免重试造成并发堆积。
