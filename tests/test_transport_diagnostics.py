@@ -69,6 +69,8 @@ def test_http_and_tool_logs_share_server_generated_id(monkeypatch, caplog):
         "completed",
         "transport_completed",
     } <= stages
+    transport_result = next(r for r in correlated if r["stage"] == "transport_completed")
+    assert transport_result["status_code"] == 200
     assert "SECRET" not in json.dumps(records)
     assert "600000" not in json.dumps(records)
     assert app.HTTP_REQUEST_ID.get() is None
@@ -129,12 +131,12 @@ def test_recent_failures_are_bounded_and_do_not_include_arguments(monkeypatch):
     )
     for number in range(25):
         app.log_request_outcome(
-            str(number), "get_a_share_quote", "failed", "timeout", app.perf_counter()
+            f"{number:032x}", "get_a_share_quote", "failed", "timeout", app.perf_counter()
         )
     runtime = app.get_market_data_health_data()["runtime"]
     assert runtime["request_counts"]["failed"] == 25
     assert len(runtime["recent_failures"]) == 20
-    assert runtime["recent_failures"][0]["request_id"] == "5"
+    assert runtime["recent_failures"][0]["request_id"] == f"{5:032x}"
     assert all(
         set(row)
         == {
@@ -145,6 +147,8 @@ def test_recent_failures_are_bounded_and_do_not_include_arguments(monkeypatch):
             "error_type",
             "elapsed_ms",
             "observed_at",
+            "event", "schema_version", "level", "service", "routing_revision",
+            "process_started_at", "error_types", "failure_layer", "method", "status_code",
         }
         for row in runtime["recent_failures"]
     )

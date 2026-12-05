@@ -181,7 +181,10 @@ def test_boundary_logs_only_safe_fields_and_hides_unexpected_exception(monkeypat
     assert logs
     assert set(logs[-1]) == {
         "request_id", "instance_id", "tool", "stage", "error_type", "elapsed_ms",
+        "event", "schema_version", "level", "observed_at", "service", "routing_revision",
+        "process_started_at", "error_types", "failure_layer", "method", "status_code",
     }
+    assert logs[-1]["failure_layer"] == "mcp_tool_execution"
     assert logs[-1]["request_id"] == result["request_id"]
     assert "SECRET" not in caplog.text
     assert "600000" not in caplog.text
@@ -313,6 +316,7 @@ def test_partial_result_logs_source_failure_category_without_raw_error(monkeypat
     )
     assert record["stage"] == "completed_partial"
     assert record["error_type"] == "timeout"
+    assert record["failure_layer"] == "upstream_data_source"
     assert "SECRET" not in caplog.text
 
 

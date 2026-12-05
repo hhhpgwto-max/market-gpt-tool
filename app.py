@@ -54,7 +54,7 @@ if not REQUEST_LOGGER.handlers:
 
 
 APP_NAME = os.getenv("MARKET_TOOL_NAME", "market-gpt-tool")
-ROUTING_REVISION = "request_resilience_market_recovery_v22"
+ROUTING_REVISION = "retained_failure_diagnostics_v23"
 # Leave transport/serialization headroom before the observed ~20s connector limit.
 MCP_RESPONSE_BUDGET_SECONDS = 17.0
 PROCESS_INSTANCE_ID = uuid4().hex
@@ -63,7 +63,25 @@ PROCESS_STARTED_MONOTONIC = perf_counter()
 HTTP_REQUEST_ID: ContextVar[str | None] = ContextVar("sentinel_http_request_id", default=None)
 REQUEST_DIAGNOSTICS_LOCK = Lock()
 REQUEST_DIAGNOSTICS: dict[str, Any] = {"started": 0, "completed": 0, "failed": 0, "cancelled": 0}
+TRANSPORT_DIAGNOSTICS = {"started": 0, "completed": 0, "failed": 0, "cancelled": 0}
 RECENT_REQUEST_FAILURES: deque[dict[str, Any]] = deque(maxlen=20)
+DIAGNOSTIC_TOOL_NAMES: set[str] = set()
+DIAGNOSTIC_ERROR_TYPES = frozenset({
+    "timeout", "service_capacity", "rate_limited", "network_error", "upstream_5xx",
+    "parse_error", "source_contract_error", "missing_data", "not_found",
+    "invalid_symbol", "unexpected_error", "official_source_blocked",
+    "official_source_failed", "instrument_unavailable", "upstream_failure",
+    "client_cancelled", "transport_error", "http_error", "unknown_error",
+})
+DIAGNOSTIC_FAILURE_LAYERS = frozenset({
+    "mcp_transport", "mcp_request_deadline", "tool_execution", "mcp_tool_execution",
+    "service_capacity", "component_cache_wait", "upstream_data_source", "unknown",
+})
+DIAGNOSTIC_STAGES = frozenset({
+    "process_ready", "process_stopping", "started", "completed", "completed_partial",
+    "failed", "client_cancelled", "transport_received", "transport_completed",
+    "transport_failed", "transport_cancelled",
+})
 # urllib otherwise rebuilds the trusted certificate store for every HTTPS request.
 # The immutable shared context keeps certificate and hostname verification enabled.
 PUBLIC_TLS_CONTEXT = ssl.create_default_context()
@@ -112,18 +130,57 @@ READ_ONLY_TOOL = ToolAnnotations(
 )
 
 
-def log_request_outcome(
-    request_id: str, tool: str, stage: str, error_type: str | None, started_at: float
-) -> None:
-    """Log a fixed, non-sensitive diagnostic allowlist, never arguments or errors."""
+def safe_diagnostic_error(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) and value in DIAGNOSTIC_ERROR_TYPES else "unknown_error"
+
+
+def emit_diagnostic(
+    stage: str, *, request_id: str | None = None, tool: str | None = None,
+    error_type: str | None = None, error_types: list[str] | None = None,
+    failure_layer: str | None = None, started_at: float | None = None,
+    method: str | None = None, status_code: int | None = None,
+) -> dict[str, Any]:
+    """One bounded JSON line for the platform archive; no free-form payload fields."""
+    safe_errors = sorted({
+        kind for value in [error_type, *(error_types or [])]
+        if (kind := safe_diagnostic_error(value)) is not None
+    })
     record = {
-        "request_id": request_id,
+        "event": "sentinel_diagnostic",
+        "schema_version": 1,
+        "level": "warning" if safe_errors else "info",
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "service": "market-gpt-tool",
+        "routing_revision": ROUTING_REVISION,
         "instance_id": PROCESS_INSTANCE_ID,
-        "tool": tool,
-        "stage": stage,
-        "error_type": error_type,
-        "elapsed_ms": int((perf_counter() - started_at) * 1000),
+        "process_started_at": PROCESS_STARTED_AT,
+        "request_id": request_id if isinstance(request_id, str) and re.fullmatch(r"[0-9a-f]{32}", request_id) else None,
+        "tool": tool if isinstance(tool, str) and tool in DIAGNOSTIC_TOOL_NAMES else None,
+        "stage": stage if isinstance(stage, str) and stage in DIAGNOSTIC_STAGES else "unknown",
+        "error_type": safe_diagnostic_error(error_type) or (safe_errors[0] if safe_errors else None),
+        "error_types": safe_errors,
+        "failure_layer": failure_layer if isinstance(failure_layer, str) and failure_layer in DIAGNOSTIC_FAILURE_LAYERS else ("unknown" if safe_errors else None),
+        "elapsed_ms": max(0, int((perf_counter() - started_at) * 1000)) if started_at is not None else None,
+        "method": method if isinstance(method, str) and method in {"POST", "GET", "DELETE", "OPTIONS", "OTHER"} else None,
+        "status_code": int(status_code) if isinstance(status_code, int) and not isinstance(status_code, bool) and 100 <= status_code <= 599 else None,
     }
+    REQUEST_LOGGER.log(
+        logging.WARNING if safe_errors else logging.INFO,
+        json.dumps(record, separators=(",", ":")),
+    )
+    return record
+
+
+def log_request_outcome(
+    request_id: str, tool: str, stage: str, error_type: str | None, started_at: float,
+    *, failure_layer: str | None = None, error_types: list[str] | None = None,
+) -> None:
+    record = emit_diagnostic(
+        stage, request_id=request_id, tool=tool, error_type=error_type,
+        error_types=error_types, failure_layer=failure_layer, started_at=started_at,
+    )
     with REQUEST_DIAGNOSTICS_LOCK:
         if stage == "started":
             REQUEST_DIAGNOSTICS["started"] += 1
@@ -133,12 +190,28 @@ def log_request_outcome(
             REQUEST_DIAGNOSTICS["failed"] += 1
         elif stage in {"completed", "completed_partial"}:
             REQUEST_DIAGNOSTICS["completed"] += 1
-        if error_type or stage == "client_cancelled":
-            RECENT_REQUEST_FAILURES.append({**record, "observed_at": datetime.now(timezone.utc).isoformat()})
-    REQUEST_LOGGER.log(
-        logging.WARNING if error_type else logging.INFO,
-        json.dumps(record, separators=(",", ":")),
+        if record["error_types"] or stage == "client_cancelled":
+            RECENT_REQUEST_FAILURES.append(record)
+
+
+def result_diagnostics(result: dict[str, Any]) -> tuple[str, str | None, str | None, list[str]]:
+    """Classify a returned failure as a failure, including handled provider errors."""
+    failed = result.get("ok") is False or result.get("data_status") == "unavailable"
+    source_errors = normalize_source_errors(result.get("source_errors"))
+    error_types = [safe_diagnostic_error(item.get("error_type")) or "unknown_error" for item in source_errors]
+    primary = safe_diagnostic_error(result.get("error_type"))
+    if primary is None:
+        primary = error_types[0] if error_types else ("missing_data" if failed else None)
+    stage = "failed" if failed else (
+        "completed_partial" if result.get("data_status") in {"partial_data", "no_data"} else "completed"
     )
+    layer = result.get("failure_layer")
+    if layer is None and primary:
+        layer = (
+            "service_capacity" if primary == "service_capacity"
+            else "unknown" if primary == "unknown_error" else "upstream_data_source"
+        )
+    return stage, primary, layer, error_types
 
 
 class NonBlockingFastMCP(FastMCP):
@@ -148,6 +221,7 @@ class NonBlockingFastMCP(FastMCP):
         register = super().tool(*args, **kwargs)
 
         def decorator(fn):
+            DIAGNOSTIC_TOOL_NAMES.add(fn.__name__)
             if iscoroutinefunction(fn):
                 register(fn)
             else:
@@ -170,32 +244,10 @@ class NonBlockingFastMCP(FastMCP):
                             asyncio.wrap_future(future),
                             timeout=MCP_RESPONSE_BUDGET_SECONDS,
                         )
-                        error_type = (
-                            result.get("error_type")
-                            if isinstance(result, dict) and result.get("ok") is False
-                            else None
-                        )
-                        stage = (
-                            "completed_partial"
-                            if result.get("data_status") in {"partial_data", "no_data"}
-                            else "completed"
-                        )
-                        if error_type is None:
-                            error_type = next(
-                                (
-                                    error["error_type"]
-                                    for error in normalize_source_errors(
-                                        result.get("source_errors")
-                                    )
-                                    if error["error_type"] in {
-                                        "timeout", "service_capacity", "rate_limited",
-                                        "network_error", "upstream_5xx", "parse_error",
-                                    }
-                                ),
-                                None,
-                            )
+                        stage, error_type, failure_layer, error_types = result_diagnostics(result)
                         log_request_outcome(
-                            request_id, fn.__name__, stage, error_type, started_at
+                            request_id, fn.__name__, stage, error_type, started_at,
+                            failure_layer=failure_layer, error_types=error_types,
                         )
                         return {**result, "request_id": request_id}
                     except TimeoutError:
@@ -229,7 +281,8 @@ class NonBlockingFastMCP(FastMCP):
                     except asyncio.CancelledError:
                         future.cancel()
                         log_request_outcome(
-                            request_id, fn.__name__, "client_cancelled", None, started_at
+                            request_id, fn.__name__, "client_cancelled", "client_cancelled", started_at,
+                            failure_layer="mcp_transport",
                         )
                         raise
                     except Exception:
@@ -247,7 +300,8 @@ class NonBlockingFastMCP(FastMCP):
                         result["error_type"] = "unexpected_error"
                         result["source_errors"][0]["error_type"] = "unexpected_error"
                     log_request_outcome(
-                        request_id, fn.__name__, "failed", result["error_type"], started_at
+                        request_id, fn.__name__, "failed", result["error_type"], started_at,
+                        failure_layer=result["failure_layer"],
                     )
                     return {**result, "request_id": request_id}
 
@@ -276,13 +330,16 @@ mcp_http_app = mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     async with mcp.session_manager.run():
-        REQUEST_LOGGER.info(json.dumps({"stage": "process_ready", "instance_id": PROCESS_INSTANCE_ID, "started_at": PROCESS_STARTED_AT, "routing_revision": ROUTING_REVISION}))
-        yield
+        emit_diagnostic("process_ready", started_at=PROCESS_STARTED_MONOTONIC)
+        try:
+            yield
+        finally:
+            emit_diagnostic("process_stopping", started_at=PROCESS_STARTED_MONOTONIC)
 
 
 app = FastAPI(
     title="Market GPT Tool",
-    version="0.22.0",
+    version="0.23.0",
     description="A read-only A-share market data MCP service for ChatGPT.",
     lifespan=lifespan,
 )
@@ -308,11 +365,24 @@ class MCPTransportDiagnostics:
             method = "OTHER"
 
         def emit(stage):
-            REQUEST_LOGGER.info(json.dumps({
-                "stage": stage, "request_id": request_id,
-                "instance_id": PROCESS_INSTANCE_ID, "method": method,
-                "status_code": status, "elapsed_ms": int((perf_counter() - started) * 1000),
-            }, separators=(",", ":")))
+            error = (
+                "client_cancelled" if stage == "transport_cancelled"
+                else "http_error" if stage == "transport_failed" and status is not None and status >= 400
+                else "transport_error" if stage == "transport_failed" else None
+            )
+            record = emit_diagnostic(
+                stage, request_id=request_id, method=method, status_code=status,
+                started_at=started, error_type=error,
+                failure_layer="mcp_transport" if error else None,
+            )
+            counter = {
+                "transport_received": "started", "transport_completed": "completed",
+                "transport_failed": "failed", "transport_cancelled": "cancelled",
+            }[stage]
+            with REQUEST_DIAGNOSTICS_LOCK:
+                TRANSPORT_DIAGNOSTICS[counter] += 1
+                if error:
+                    RECENT_REQUEST_FAILURES.append(record)
 
         async def traced_send(message):
             nonlocal status
@@ -335,6 +405,8 @@ class MCPTransportDiagnostics:
             outcome = "transport_failed"
             raise
         finally:
+            if outcome == "transport_completed" and (status is None or status >= 400):
+                outcome = "transport_failed"
             emit(outcome)
             HTTP_REQUEST_ID.reset(token)
 
@@ -13776,6 +13848,7 @@ def get_market_snapshot_data(
 def get_market_data_health_data() -> dict[str, Any]:
     with REQUEST_DIAGNOSTICS_LOCK:
         request_counts = dict(REQUEST_DIAGNOSTICS)
+        transport_counts = dict(TRANSPORT_DIAGNOSTICS)
         recent_failures = list(RECENT_REQUEST_FAILURES)
     with SOURCE_HEALTH_LOCK:
         observed = deepcopy(SOURCE_HEALTH)
@@ -13951,9 +14024,21 @@ def get_market_data_health_data() -> dict[str, Any]:
             "process_started_at": PROCESS_STARTED_AT,
             "uptime_seconds": round(perf_counter() - PROCESS_STARTED_MONOTONIC, 3),
             "request_counts": request_counts,
+            "transport_counts": transport_counts,
             "recent_failures": recent_failures,
             "diagnostic_scope": "this_process_only_resets_on_restart",
             "log_correlation": "transport_received_and_tool_started_share_request_id",
+            "history_archive": {
+                "backend": "render_application_logs" if os.getenv("RENDER") == "true" else "external_stderr_collector_if_configured",
+                "retention_days": 7 if os.getenv("RENDER") == "true" else None,
+                "retention_basis": "Render Hobby application logs policy verified 2026-12-06; platform controls retention",
+                "access": "service_owner_dashboard_not_public_mcp",
+                "lookup_fields": ["request_id", "instance_id", "stage", "failure_layer", "observed_at"],
+                "event_filter": "sentinel_diagnostic",
+                "history_loaded_in_this_response": False,
+                "availability": "platform_managed_not_probed_by_health",
+                "limits": "Retention expiry, platform ingestion limits or termination before emission can leave gaps. Missing logs do not prove a cold start or network cause.",
+            },
             "recovery": "For a connection timeout with no server request_id, wait for service readiness and retry the read once. For structured timeouts, retry only missing components; do not fan out duplicate packets.",
         },
         "routing_revision": ROUTING_REVISION,
