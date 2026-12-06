@@ -50,7 +50,7 @@ ChatGPT Business 自定义应用填写方式：
 
 - 复用 Render 免费 Hobby 的 Application logs，平台保存应用标准输出/错误 **7 天**，独立于服务进程与临时磁盘；不新增数据库、密钥或付费服务。该保留能力原本就有，v23 补齐可检索的结构化故障内容。[Render 日志保留](https://render.com/docs/logging)
 - 每条本层诊断日志带 `event=sentinel_diagnostic`、`schema_version=1`、UTC 时间、代码版本、实例/请求编号、阶段、错误类别集合和 `failure_layer`。类别与字段使用白名单，不保存工具参数、证券代码、URL、授权头、请求正文或异常原文。
-- 区分 `mcp_transport`、`mcp_request_deadline`、`tool_execution`、`service_capacity`、`component_cache_wait`、`upstream_data_source`。返回的 `ok=false`/`unavailable` 正确计为失败；部分成功保留全部归一化错误类别，包括数据格式错误，而不是只保留第一个超时。HTTP 异常、4xx/5xx 和取消另计传输计数，不与工具计数相加冒充独立请求数。
+- 区分 `mcp_transport`、`mcp_request_deadline`、`tool_execution`、`service_capacity`、`component_cache_wait`、`upstream_data_source`、`input_validation`。返回的 `ok=false`/`unavailable` 正确计为失败；部分成功保留全部归一化错误类别，包括数据格式错误，而不是只保留第一个超时。HTTP 异常、4xx/5xx 和取消另计传输计数，不与工具计数相加冒充独立请求数。
 - 启动和正常关闭开始时记录 `process_ready` / `process_stopping`。`/health` 与健康工具仍只提供本进程计数/最近20条故障，重启后清空；新增 `history_archive` 说明历史在平台日志中，**不假装已读取历史、不把空内存理解成历史无故障**。
 - 排障入口：Render → market-gpt-tool → Logs → Application logs，时间选 Last 7 days。用 `request_id` 查完整链；没有请求编号时按用户给出的时间窗口，查 `process_ready`、`transport_received` 与 `failure_layer`。故障层级未知就保留未知，不能单凭没有日志断定冷启动或客户端网络问题。日志只通过现有服务所有者后台查阅，不新增公开历史接口。
 - 跨实例可追踪不等于永久保存：超过7天、平台每实例每分钟6000行上限、进程在发出日志前被终止等情况仍可能有缺口。需要保留的个案应在窗口内由所有者另行导出；本服务不自动将日志上传公开仓库或 Actions 制品。[Render 日志限制](https://render.com/docs/logging)

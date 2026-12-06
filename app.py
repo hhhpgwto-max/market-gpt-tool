@@ -76,6 +76,7 @@ DIAGNOSTIC_ERROR_TYPES = frozenset({
 DIAGNOSTIC_FAILURE_LAYERS = frozenset({
     "mcp_transport", "mcp_request_deadline", "tool_execution", "mcp_tool_execution",
     "service_capacity", "component_cache_wait", "upstream_data_source", "unknown",
+    "input_validation",
 })
 DIAGNOSTIC_STAGES = frozenset({
     "process_ready", "process_stopping", "started", "completed", "completed_partial",
@@ -208,7 +209,8 @@ def result_diagnostics(result: dict[str, Any]) -> tuple[str, str | None, str | N
     layer = result.get("failure_layer")
     if layer is None and primary:
         layer = (
-            "service_capacity" if primary == "service_capacity"
+            "input_validation" if primary == "invalid_symbol"
+            else "service_capacity" if primary == "service_capacity"
             else "unknown" if primary == "unknown_error" else "upstream_data_source"
         )
     return stage, primary, layer, error_types
@@ -14059,7 +14061,9 @@ def mcp_error(
     message = str(exc.detail)
     error_type = classify_error_type(message, exc.status_code)
     failure_layer = failure_layer or (
-        "service_capacity"
+        "input_validation"
+        if error_type == "invalid_symbol"
+        else "service_capacity"
         if error_type == "service_capacity"
         else "component_cache_wait"
         if "in-flight cache refresh" in message.lower()

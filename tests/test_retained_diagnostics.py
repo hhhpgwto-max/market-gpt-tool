@@ -177,6 +177,15 @@ def test_unknown_failure_does_not_claim_an_upstream_cause(layer):
     assert record["error_type"] == "unknown_error"
 
 
+def test_invalid_input_is_not_reported_as_provider_fault(caplog):
+    _, result = asyncio.run(app.mcp.call_tool("get_a_share_quote", {"symbol": ""}))
+    assert result["ok"] is False
+    assert result["error_type"] == "invalid_symbol"
+    assert result["failure_layer"] == "input_validation"
+    assert records(caplog)[-1]["failure_layer"] == "input_validation"
+    assert app.REQUEST_DIAGNOSTICS["failed"] == 1
+
+
 @pytest.mark.parametrize("on_render", [True, False])
 def test_health_does_not_pretend_to_load_archive(monkeypatch, on_render):
     monkeypatch.setenv("RENDER", "true" if on_render else "")
