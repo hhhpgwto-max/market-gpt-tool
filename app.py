@@ -54,7 +54,7 @@ if not REQUEST_LOGGER.handlers:
 
 
 APP_NAME = os.getenv("MARKET_TOOL_NAME", "market-gpt-tool")
-ROUTING_REVISION = "retained_failure_diagnostics_v23"
+ROUTING_REVISION = "session_evidence_quality_v24"
 # Leave transport/serialization headroom before the observed ~20s connector limit.
 MCP_RESPONSE_BUDGET_SECONDS = 17.0
 PROCESS_INSTANCE_ID = uuid4().hex
@@ -69,7 +69,7 @@ DIAGNOSTIC_TOOL_NAMES: set[str] = set()
 DIAGNOSTIC_ERROR_TYPES = frozenset({
     "timeout", "service_capacity", "rate_limited", "network_error", "upstream_5xx",
     "parse_error", "source_contract_error", "missing_data", "not_found",
-    "invalid_symbol", "unexpected_error", "official_source_blocked",
+    "invalid_symbol", "invalid_parameter", "unexpected_error", "official_source_blocked",
     "official_source_failed", "instrument_unavailable", "upstream_failure",
     "client_cancelled", "transport_error", "http_error", "unknown_error",
 })
@@ -209,7 +209,7 @@ def result_diagnostics(result: dict[str, Any]) -> tuple[str, str | None, str | N
     layer = result.get("failure_layer")
     if layer is None and primary:
         layer = (
-            "input_validation" if primary == "invalid_symbol"
+            "input_validation" if primary in {"invalid_symbol", "invalid_parameter"}
             else "service_capacity" if primary == "service_capacity"
             else "unknown" if primary == "unknown_error" else "upstream_data_source"
         )
@@ -341,7 +341,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Market GPT Tool",
-    version="0.23.0",
+    version="0.24.0",
     description="A read-only A-share market data MCP service for ChatGPT.",
     lifespan=lifespan,
 )
@@ -1143,15 +1143,12 @@ def classify_error_type(message: Any, status_code: int | None = None) -> str:
         return "timeout"
     if "quote_missing_essential_price" in text:
         return "missing_data"
+    if any(token in text for token in ("issuer mismatch", "issuer identity", "identity mismatch")):
+        return "source_contract_error"
     if status_code == 404 or "not found" in text or "not_found" in text:
         return "not_found"
-    if (
-        status_code == 400
-        or "must be" in text
-        or "invalid" in text
-        or "required" in text
-    ):
-        return "invalid_symbol"
+    if status_code in {400, 422}:
+        return "invalid_symbol" if re.search(r"\bsymbols?\b", text) else "invalid_parameter"
     if status_code == 429 or "429" in text or "rate limit" in text or "rate_limited" in text:
         return "rate_limited"
     if any(
@@ -1382,6 +1379,11 @@ def standardize_tool_success(
     content.setdefault("missing_fields", [])
     content.setdefault("conflicts", [])
     content.setdefault("data_status", "full_data")
+    if content["data_status"] == "full_data" and (
+        content["missing_fields"] or content["conflicts"]
+        or str(content.get("coverage_status") or "").startswith("partial")
+    ):
+        content["data_status"] = "partial_data"
     content.setdefault("detail_level", "summary")
     market_time = (
         content.get("market_time")
@@ -1396,12 +1398,12 @@ def standardize_tool_success(
         if source_time is not None
         else None
     )
-    is_stale = False
-    stale_reason = None
+    is_stale = bool(content.get("is_stale"))
+    stale_reason = content.get("stale_reason")
     if market_time:
-        is_stale = is_market_time_stale(market_time)
-        if is_stale:
-            stale_reason = "market_time_lags_current_trading_session"
+        if is_market_time_stale(market_time):
+            is_stale = True
+            stale_reason = stale_reason or "market_time_outside_verified_session"
     elif (
         trade_date
         and market_status in {"open", "lunch_break"}
@@ -1652,6 +1654,7 @@ def read_public_json(
     errors = []
     source = source_name_from_url(url)
     effective_attempts = max(1, min(attempts, 2))
+    last_error = None
     for _ in range(effective_attempts):
         started_at = perf_counter()
         try:
@@ -1662,6 +1665,7 @@ def read_public_json(
             )
             return payload
         except (OSError, URLError, json.JSONDecodeError, UnicodeError) as exc:
+            last_error = exc
             errors.append(str(exc))
             record_source_health(
                 source, False, int((perf_counter() - started_at) * 1000), str(exc)
@@ -1671,7 +1675,7 @@ def read_public_json(
     raise HTTPException(
         status_code=502,
         detail=f"Failed to fetch public market data: {'; '.join(errors)}",
-    )
+    ) from last_error
 
 
 def read_public_json_pooled(url: str, referer: str) -> Any:
@@ -2442,8 +2446,9 @@ def get_batch_quote_data(symbols: Any) -> dict[str, Any]:
             if item.get(field) is None or (field == "market_time" and parse_market_datetime(item[field]) is None):
                 missing_fields.append(f"{item['identifier']}.{field}")
     time_alignment = current_snapshot_time_alignment(
-        results[0].get("market_time") if results else None,
+        None,
         {item["identifier"]: {"market_time": item.get("market_time")} for item in results},
+        reference_label=None,
     )
     if results and time_alignment["status"] != "aligned":
         missing_fields.append("aligned_batch_market_times")
@@ -3853,9 +3858,11 @@ def current_snapshot_time_alignment(
     filter_payloads: dict[str, dict[str, Any]],
     maximum_gap_seconds: int = 300,
     enforce_live_freshness: bool = False,
+    *,
+    reference_label: str | None = "market_overview",
 ) -> dict[str, Any]:
     component_times = {
-        "market_overview": clean_value(overview_market_time),
+        **({reference_label: clean_value(overview_market_time)} if reference_label else {}),
         **{
             name: clean_value(payload.get("market_time"))
             for name, payload in filter_payloads.items()
@@ -5652,6 +5659,8 @@ def get_announcement_data(symbol: str, days: int, limit: int) -> dict[str, Any]:
     )
     errors = []
     source = f"official_{security['exchange'].lower()}_announcements"
+    started = perf_counter()
+    recovery = "primary_source"
     try:
         items = loader(symbol, start.isoformat(), end.isoformat(), limit)
     except Exception as exc:
@@ -5659,9 +5668,22 @@ def get_announcement_data(symbol: str, days: int, limit: int) -> dict[str, Any]:
         try:
             items = get_cninfo_announcements(symbol, start.isoformat(), end.isoformat(), limit)
             source = "official_cninfo_announcements"
+            recovery = "official_fallback_used"
         except Exception as fallback_exc:
             detail = fallback_exc.detail if isinstance(fallback_exc, HTTPException) else type(fallback_exc).__name__
-            raise HTTPException(status_code=502, detail=f"Official announcement routes unavailable: {errors[0]['message']}; CNINFO: {detail}") from fallback_exc
+            errors.append({"source": "official_cninfo_announcements", "error_type": "official_source_failed", "message": str(detail)})
+            unavailable = f"Official announcement routes unavailable: {errors[0]['message']}; CNINFO: {detail}"
+            # Reserve 3s for one primary retry plus margin inside the 12s packet.
+            # Never retry a denied request, issuer mismatch or malformed response.
+            cause = exc.__cause__ or exc
+            transient = isinstance(cause, OSError) and not isinstance(cause, HTTPError) and is_transient_public_read_error(cause)
+            if not transient or perf_counter() - started >= 8:
+                raise HTTPException(status_code=502, detail=unavailable) from fallback_exc
+            try:
+                items = loader(symbol, start.isoformat(), end.isoformat(), limit)
+            except Exception as retry_exc:
+                raise HTTPException(status_code=502, detail=f"{unavailable}; bounded retry failed") from retry_exc
+            recovery = "primary_retry_used"
     return {
         "symbol": symbol,
         "exchange": security["exchange"],
@@ -5671,7 +5693,7 @@ def get_announcement_data(symbol: str, days: int, limit: int) -> dict[str, Any]:
         "data_status": "partial_data" if errors else "full_data" if items else "no_data",
         "source": [source],
         "source_errors": errors,
-        "recovery_status": "official_fallback_used" if errors else "primary_source",
+        "recovery_status": recovery,
         "queried_at": now_iso(),
         "note": "Event tags are mechanical title matches. Event dates are publication dates unless explicitly stated otherwise. CNINFO is SZSE's official disclosure platform; fallback provenance is explicit and failed primary coverage remains partial.",
     }
@@ -6363,7 +6385,7 @@ def completed_daily_history(
     if latest_date != now.date().isoformat():
         return eligible, False
     trading_day = is_confirmed_a_share_trading_day(now.date())
-    session_is_complete = trading_day is not False and (now.hour, now.minute) >= (15, 5)
+    session_is_complete = trading_day is True and (now.hour, now.minute) >= (15, 5)
     return (eligible if session_is_complete else eligible[:-1]), not session_is_complete
 
 
@@ -6914,7 +6936,47 @@ def compact_intraday_context(payload: dict[str, Any]) -> dict[str, Any]:
     } | {"latest_minutes": (payload.get("items") or [])[-10:]}
 
 
-def decision_component_quality(component: str, payload: Any) -> dict[str, Any]:
+def last_completed_session(now: datetime, *, close_minute: int) -> str | None:
+    trading_day = is_confirmed_a_share_trading_day(now.date())
+    if trading_day is None:
+        return None
+    if trading_day and (now.hour, now.minute) >= (15, close_minute):
+        return now.date().isoformat()
+    return nearest_confirmed_trading_day(now.date(), -1)
+
+
+def decision_time_issue(component: str, data: dict[str, Any], now: datetime) -> str | None:
+    """Check exchange clocks, never the request time or an issuer's report date."""
+    if component == "historical_context":
+        expected = last_completed_session(now, close_minute=5)
+        if not expected or data.get("latest_complete_trade_date") != expected:
+            return "unverified_completed_session"
+        return None
+    if component == "quote":
+        times = [(data.get("quote") or {}).get("quote_time")]
+    elif component == "intraday":
+        times = [data.get("market_time") or data.get("latest_market_time")]
+    elif component == "relative_strength":
+        times = [
+            row.get("market_time") or row.get("quote_time")
+            for row in (data.get("target") or {}, data.get("benchmark") or {})
+        ]
+    elif component == "market_overview":
+        times = [data.get("market_time")]
+        times.extend(row.get("market_time") for row in data.get("indices") or [])
+        if (data.get("market_breadth") or {}).get("all_market"):
+            alignment = (data.get("current_market_structure") or {}).get("temporal_alignment") or {}
+            times.append((alignment.get("component_market_times") or {}).get("market_breadth"))
+    else:
+        return None
+    if any(parse_market_datetime(value) is None for value in times):
+        return "unverified_market_time"
+    if any(is_market_time_stale(value, now) for value in times):
+        return "market_time_outside_current_session"
+    return None
+
+
+def decision_component_quality(component: str, payload: Any, *, now: datetime | None = None) -> dict[str, Any]:
     """Separate evidence availability, completeness and reported cache freshness."""
     data = payload if isinstance(payload, dict) else {}
 
@@ -7019,6 +7081,9 @@ def decision_component_quality(component: str, payload: Any) -> dict[str, Any]:
     is_complete = (has_data or successful_empty) and not reasons
     if is_stale:
         reasons.append("reported_stale_data")
+    issue = decision_time_issue(component, data, now or datetime.now(MARKET_TIMEZONE)) if has_data else None
+    if issue:
+        reasons.append(issue)
     status = (
         "empty_result"
         if successful_empty and not is_stale
@@ -7028,17 +7093,19 @@ def decision_component_quality(component: str, payload: Any) -> dict[str, Any]:
         if not has_data and not successful_empty
         else "stale_cache"
         if is_stale
+        else "unverified_time"
+        if issue
         else "partial_data"
         if not is_complete
         else "available"
     )
     return {
         "status": status,
-        "data_status": reported_status or ("full_data" if is_complete else status),
+        "data_status": "partial_data" if issue else reported_status or ("full_data" if is_complete else status),
         "has_data": has_data,
         "no_records": successful_empty,
         "is_complete": is_complete,
-        "is_fresh": (has_data or successful_empty) and not is_stale,
+        "is_fresh": (has_data or successful_empty) and not is_stale and not issue,
         "quality_reasons": reasons,
         **{
             key: data[key]
@@ -7103,6 +7170,7 @@ def decision_context_follow_up_tools(
             "partial_data",
             "no_data",
             "stale_cache",
+            "unverified_time",
         }:
             continue
         recommendations.append(
@@ -7315,6 +7383,7 @@ def build_evidence_snapshot(
     benchmark_time = benchmark_quote.get("market_time") or benchmark_quote.get("quote_time")
     alignment = current_snapshot_time_alignment(
         relative_time, {"benchmark": {"market_time": benchmark_time}},
+        reference_label="target",
     )
     for name in ("target_change_pct", "benchmark_change_pct", "relative_to_benchmark_pct_points"):
         add(
@@ -7447,8 +7516,9 @@ def get_decision_context_data(
     results, statuses, errors = collect_components(
         loaders, 12, DECISION_COMPONENT_EXECUTOR
     )
+    assessment_time = datetime.now(MARKET_TIMEZONE)
     for name, payload in results.items():
-        statuses[name].update(decision_component_quality(name, payload))
+        statuses[name].update(decision_component_quality(name, payload, now=assessment_time))
     if security["security_type"] in {"etf", "lof"}:
         statuses["official_announcements"] = {
             "status": "not_applicable_to_exchange_listed_fund",
@@ -7553,6 +7623,9 @@ def get_decision_context_data(
         "benchmark_identifier": benchmark,
         "snapshot_started_at": started_iso,
         "snapshot_completed_at": completed_iso,
+        "market_time": ((quote_payload or {}).get("quote") or {}).get("quote_time"),
+        "is_stale": not statuses.get("quote", {}).get("is_fresh", False),
+        "stale_reason": None if statuses.get("quote", {}).get("is_fresh") else "quote_freshness_unverified",
         "snapshot_span_ms": int((perf_counter() - started_at) * 1000),
         "component_status": statuses,
         "available_component_count": available_count,
@@ -7567,7 +7640,7 @@ def get_decision_context_data(
         "complete_component_count": complete_count,
         "fresh_component_count": fresh_count,
         "complete_fresh_component_count": complete_fresh_count,
-        "component_count_scope": "Available means nonempty usable evidence, not completeness. A confirmed successful empty search is complete but has no records. Fresh means no reported stale cache/data flag, not proof of real-time source delivery; report publication age is not cache age.",
+        "component_count_scope": "Available means nonempty evidence, not completeness. Confirmed empty searches have no records. Fresh checks cache flags and session times for market components, not real-time delivery; report publication age is not cache age.",
         "requested_component_count": requested_count,
         "applicable_components": sorted(applicable_component_names),
         "recommended_follow_up_tools": recommended_follow_ups,
@@ -7664,12 +7737,14 @@ def get_relative_strength_data(
     benchmark_alignment = current_snapshot_time_alignment(
         target_time,
         {"benchmark": {"market_time": (benchmark_quote or {}).get("market_time") or (benchmark_quote or {}).get("quote_time")}},
+        reference_label="target",
     )
     peer_quotes = [quotes[peer] for peer in peers if peer in quotes]
     peer_alignment = {
         peer: current_snapshot_time_alignment(
             target_time,
             {"peer": {"market_time": quotes.get(peer, {}).get("market_time") or quotes.get(peer, {}).get("quote_time")}},
+            reference_label="target",
         )
         for peer in peers
     }
@@ -8790,8 +8865,12 @@ def get_a_share_trading_calendar_data(
 
 def market_status_at(now: datetime | None = None) -> str:
     now = now or datetime.now(MARKET_TIMEZONE)
+    if now.tzinfo is not None:
+        now = now.astimezone(MARKET_TIMEZONE)
     trading_day = is_confirmed_a_share_trading_day(now.date())
-    if trading_day is False or (trading_day is None and now.weekday() >= 5):
+    if trading_day is None:
+        return "unknown"
+    if trading_day is False:
         return "closed"
     minute = now.hour * 60 + now.minute
     if minute < 9 * 60 + 30:
@@ -9180,18 +9259,11 @@ def is_market_time_stale(market_time: str | None, now: datetime | None = None) -
     )
     status = market_status_at(now)
     source_time = parse_market_datetime(market_time)
-    if source_time is None:
+    if source_time is None or status == "unknown" or source_time > now + timedelta(seconds=60):
         return True
-    if status == "closed":
-        trading_day = is_confirmed_a_share_trading_day(now.date())
-        if trading_day is True and (now.hour, now.minute) >= (15, 0):
-            return source_time.date() != now.date() or (
-                source_time.hour,
-                source_time.minute,
-            ) < (15, 0)
-        return False
-    if status not in {"open", "lunch_break"}:
-        return False
+    if status in {"closed", "pre_open"}:
+        expected = last_completed_session(now, close_minute=0)
+        return source_time.date().isoformat() != expected or (source_time.hour, source_time.minute) < (15, 0)
     if source_time.date() != now.date():
         return True
     freshness_reference = (
@@ -14062,7 +14134,7 @@ def mcp_error(
     error_type = classify_error_type(message, exc.status_code)
     failure_layer = failure_layer or (
         "input_validation"
-        if error_type == "invalid_symbol"
+        if error_type in {"invalid_symbol", "invalid_parameter"}
         else "service_capacity"
         if error_type == "service_capacity"
         else "component_cache_wait"

@@ -140,6 +140,39 @@ def test_sse_contradictory_list_fields_do_not_drop_disclosures(monkeypatch):
         app.get_sse_announcements("600001", "2026-07-01", "2026-07-20", 3)
 
 
+@pytest.mark.parametrize("elapsed,reason,recover,attempts", [
+    (4, "timed out", True, 2), (4, "timed out", False, 2),
+    (8, "timed out", False, 1), (1, "issuer mismatch", False, 1),
+])
+def test_announcement_retry_requires_transient_error_and_budget(monkeypatch, elapsed, reason, recover, attempts):
+    clock = iter([0, elapsed])
+    monkeypatch.setattr(app, "perf_counter", lambda: next(clock))
+    calls = []
+
+    def primary(*args):
+        calls.append(args)
+        if recover and len(calls) == 2:
+            return [{"title": "synthetic"}]
+        if reason == "timed out":
+            raise app.HTTPException(status_code=502, detail=reason) from TimeoutError()
+        raise app.HTTPException(status_code=502, detail=reason)
+
+    def fallback(*args):
+        raise TimeoutError()
+
+    monkeypatch.setattr(app, "get_szse_announcements", primary)
+    monkeypatch.setattr(app, "get_cninfo_announcements", fallback)
+    if recover:
+        result = app.get_announcement_data("000001", 180, 10)
+        assert result["count"] == 1 and len(result["source_errors"]) == 2
+        assert result["data_status"] == "partial_data"
+        assert result["recovery_status"] == "primary_retry_used"
+    else:
+        with pytest.raises(app.HTTPException, match="unavailable"):
+            app.get_announcement_data("000001", 180, 10)
+    assert len(calls) == attempts
+
+
 def test_cninfo_truncated_page_is_failure(monkeypatch):
     payload = cninfo_payload()
     payload["totalAnnouncement"] = 5

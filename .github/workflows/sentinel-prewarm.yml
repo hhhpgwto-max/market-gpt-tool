@@ -1,11 +1,7 @@
 name: Sentinel free prewarm
 
 on:
-  schedule:
-    # UTC; Beijing weekdays 08:45-15:30. Avoid the busy top of each hour.
-    - cron: '45,50,55 0 * * 1-5'
-    - cron: '3-58/5 1-6 * * 1-5'
-    - cron: '3-28/5 7 * * 1-5'
+  # Manual diagnosis only. The independent scheduled trigger lives in prewarm/.
   workflow_dispatch:
     inputs:
       force:

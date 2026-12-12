@@ -6,3 +6,5 @@ __pycache__/
 .ruff_cache/
 dist/
 build/
+.wrangler/
+node_modules/

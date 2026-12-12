@@ -34,6 +34,7 @@ def test_complete_primary_never_issues_fallback(monkeypatch):
     result = app.get_batch_quote_data(["600000"])
     assert result["count"] == 1
     assert result["source"] == ["eastmoney_batch:test-host"]
+    assert set(result["time_alignment"]["component_market_times"]) == {result["results"][0]["identifier"]}
     assert result["data_status"] == "full_data"
 
 

@@ -1,7 +1,7 @@
 """Offline regressions for evidence quality; no public-source requests."""
 
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -12,16 +12,26 @@ from test_mcp import market_app as app
 def packet_sources(monkeypatch):
     app.TOOL_CACHE.clear()
     app.TOOL_CACHE_INFLIGHT.clear()
+    stamp = "2026-12-11T15:00:00+08:00"
+
+    class Saturday(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 12, 10, tzinfo=app.MARKET_TIMEZONE).astimezone(tz)
+
+    monkeypatch.setattr(app, "datetime", Saturday)
     payloads = {
-        "quote": {"quote": {"price": 10, "name": "Test"}},
-        "intraday": {"items": [{"price": 10}]},
+        "quote": {"quote": {"price": 10, "name": "Test", "quote_time": stamp}},
+        "intraday": {"items": [{"price": 10}], "latest_market_time": stamp},
         "historical_context": {
             "latest_complete_close": 10,
+            "latest_complete_trade_date": stamp[:10],
             "windows": {"20": {"window_complete": True, "return_pct": 1}},
         },
         "security_reference": {"name": "Test", "listing_date": "2000-01-01"},
-        "relative_strength": {"relative_to_benchmark_pct_points": 0},
-        "market_overview": {"indices": [{"price": 3000}]},
+        "relative_strength": {"relative_to_benchmark_pct_points": 0,
+                              "target": {"quote_time": stamp}, "benchmark": {"quote_time": stamp}},
+        "market_overview": {"indices": [{"price": 3000, "market_time": stamp}], "market_time": stamp},
         "news": {"items": [{"title": "Test news"}]},
         "official_announcements": {"items": [{"title": "Test announcement"}]},
         "financials": {"items": [{"report_period": "2020-01-01", "basic_eps": 1.5}]},
@@ -53,6 +63,31 @@ def test_normal_packet_and_old_disclosure_are_complete(packet_sources):
     assert result["complete_fresh_component_count"] == 9
     assert result["recommended_follow_up_tools"] == []
     assert result["component_status"]["financials"]["is_fresh"] is True
+
+
+@pytest.mark.parametrize("stamp", [None, "2026-11-20T15:00:00+08:00", "2026-12-14T15:00:00+08:00"])
+def test_unverified_quote_never_becomes_fresh_evidence(packet_sources, stamp):
+    packet_sources["quote"].update(source="fixture")
+    packet_sources["quote"]["quote"]["quote_time"] = stamp
+    result = app.get_decision_context_data("600519", None)
+    assert result["data_status"] == "partial_data"
+    assert result["is_stale"]
+    assert result["component_status"]["quote"]["is_fresh"] is False
+    assert result["recommended_follow_up_tools"][0]["missing_component"] == "quote"
+    evidence = result["evidence_snapshot"]
+    item = evidence["facts"]["quote.price"]
+    fact = {**evidence["contexts"][item["context_id"]], **item}
+    assert fact["quality"]["status"] != "available"
+
+
+def test_history_and_benchmark_checked_separately(packet_sources):
+    packet_sources["historical_context"]["latest_complete_trade_date"] = "2026-12-10"
+    packet_sources["relative_strength"]["benchmark"]["quote_time"] = "2026-12-10T15:00:00+08:00"
+    result = app.get_decision_context_data("600519", None)
+    assert result["component_status"]["quote"]["is_fresh"]
+    assert {x["missing_component"] for x in result["recommended_follow_up_tools"]} == {
+        "historical_context", "relative_strength"
+    }
 
 
 @pytest.mark.parametrize(
@@ -265,6 +300,8 @@ def test_real_historical_builder_quality_reaches_packet(
     packet_sources, monkeypatch, missing_close
 ):
     rows = history_rows(260)
+    for index, row in enumerate(reversed(rows)):
+        row["date"] = (date(2026, 12, 11) - timedelta(days=index)).isoformat()
     if missing_close:
         rows[-10]["close"] = None
     monkeypatch.setattr(

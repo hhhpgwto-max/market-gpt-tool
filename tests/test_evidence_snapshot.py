@@ -116,6 +116,7 @@ def test_malformed_optional_components_do_not_break_the_evidence_packet():
 
 
 def test_integrated_packet_uses_existing_loaders_only(packet_sources, monkeypatch):  # noqa: F811
+    packet_sources["quote"]["quote"].pop("quote_time")
     def forbidden(*_args, **_kwargs):
         raise AssertionError("new source request from evidence projection")
     monkeypatch.setattr(app, "read_public_json", forbidden)
@@ -124,4 +125,5 @@ def test_integrated_packet_uses_existing_loaders_only(packet_sources, monkeypatc
     assert result["evidence_snapshot"]["symbol"] == "600519"
     assert result["evidence_snapshot"]["facts"]["quote.price"]["value"] == 10
     assert fact(result["evidence_snapshot"], "quote.price")["as_of"] is None
+    assert result["component_status"]["quote"]["is_fresh"] is False
     assert result["evidence_snapshot"]["coverage"]["status"] == "partial"

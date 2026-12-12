@@ -10,6 +10,7 @@ import pytest
 
 from test_mcp import market_app as app
 from test_mcp import fake_get_quote_data
+from test_research_quality import packet_sources  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -63,7 +64,7 @@ def test_source_race_cancels_unused_queued_work(monkeypatch):
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def test_packet_components_share_cache_and_exact_followups(monkeypatch):
+def test_packet_components_share_cache_and_exact_followups(monkeypatch, packet_sources):  # noqa: F811
     app.TOOL_CACHE.clear()
     app.TOOL_CACHE_INFLIGHT.clear()
     lock = Lock()
@@ -74,8 +75,8 @@ def test_packet_components_share_cache_and_exact_followups(monkeypatch):
             counts["market"] += 1
         return {
             "source": "test",
-            "indices": [{"price": 3000}],
-            "effective_market_time": "2026-09-18T15:00:00+08:00",
+            **packet_sources["market_overview"],
+            "effective_market_time": packet_sources["market_overview"]["market_time"],
         }
 
     def financials(_symbol, _limit):
@@ -83,19 +84,6 @@ def test_packet_components_share_cache_and_exact_followups(monkeypatch):
             counts["financials"] += 1
         return {"source": "test", "items": [{"basic_eps": 1.5}]}
 
-    evidence = {
-        "get_quote_data": {"quote": {"price": 10}},
-        "get_intraday_data": {"items": [{"price": 10}]},
-        "get_cached_historical_context_data": {"latest_complete_close": 10},
-        "get_resilient_security_reference_data": {"name": "Test"},
-        "get_relative_strength_data": {"relative_to_benchmark_pct_points": 0},
-        "get_news_data": {"items": [{"title": "Test news"}]},
-        "get_announcement_data": {"items": [{"title": "Test announcement"}]},
-    }
-    for name, payload in evidence.items():
-        monkeypatch.setattr(
-            app, name, lambda *_args, value=payload: {"source": "test", **value}
-        )
     monkeypatch.setattr(app, "get_market_overview_data", market)
     monkeypatch.setattr(app, "get_financial_data", financials)
     monkeypatch.setattr(app, "build_security_status_data", lambda *_args: {})
@@ -114,7 +102,7 @@ def test_packet_components_share_cache_and_exact_followups(monkeypatch):
     assert counts["financials"] == 2
     assert (
         results[0]["decision_inputs"]["market_overview"]["effective_market_time"]
-        == "2026-09-18T15:00:00+08:00"
+        == packet_sources["market_overview"]["market_time"]
     )
 
 
